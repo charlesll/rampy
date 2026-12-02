@@ -16,6 +16,12 @@ Wanted features (planned)
 
 - peak fitting (in particular for maps): working on a Scikit-Learn API
 
+Unreleased
+----------
+
+  - Fix map import, background correction, despiking and numerical truncation; validate map data and undefined calculations.
+  - Repair experimental map peak fitting. Its corrected outputs have shapes ``(positions, 5)`` and ``(n_y, n_x, 5)`` instead of including uninitialized placeholders.
+
 0.6.4 (stable)
 ----------------
 
