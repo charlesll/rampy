@@ -7,6 +7,14 @@
 #
 #############################################################################
 
+import bz2
+import csv
+import gzip
+import io
+import lzma
+import math
+import os
+
 import pandas as pd
 import numpy as np
 from scipy.optimize import curve_fit
@@ -245,36 +253,148 @@ class maps():
             A_max2 = np.trapz(sp_2[:,1],sp_2[:,0])
             self.A_ratio[i] = A_max1/A_max2
 
+def _is_numeric_renishaw_row(line, sep):
+    """Return True if *line* parses into 4 finite numeric values under *sep*."""
+    cleaned = line.rstrip("\r\n")
+    if not cleaned.strip():
+        return False
+    try:
+        fields = next(csv.reader([cleaned], delimiter=sep))
+    except csv.Error:
+        return False
+    if len(fields) != 4:
+        return False
+    for field in fields:
+        try:
+            value = float(field.strip())
+        except ValueError:
+            return False
+        if not math.isfinite(value):
+            return False
+    return True
+
+
+def _probe_renishaw_lines(readline, max_header_lines=100):
+    """Scan up to *max_header_lines* lines to locate the first numeric row."""
+    buffered = []
+    for idx in range(max_header_lines):
+        raw = readline()
+        if not raw:
+            break
+        line = (
+            raw.decode("utf-8-sig", errors="replace")
+            if isinstance(raw, (bytes, bytearray))
+            else raw
+        )
+        if idx == 0:
+            line = line.lstrip("\ufeff")
+        buffered.append(line)
+        if _is_numeric_renishaw_row(line, "\t"):
+            return idx, "\t", buffered
+
+    for idx, line in enumerate(buffered):
+        if _is_numeric_renishaw_row(line, ","):
+            return idx, ",", buffered
+
+    raise ValueError(
+        "Could not find numeric 4-column Renishaw map data "
+        f"within the first {max_header_lines} lines."
+    )
+
+
+def _open_renishaw_text(file):
+    """Open a local (optionally compressed) Renishaw file for text probing."""
+    suffix = os.path.splitext(os.fspath(file))[1].lower()
+    if suffix == ".gz":
+        return gzip.open(file, "rt", encoding="utf-8-sig", errors="replace")
+    if suffix == ".bz2":
+        return bz2.open(file, "rt", encoding="utf-8-sig", errors="replace")
+    if suffix == ".xz":
+        return lzma.open(file, "rt", encoding="utf-8-sig", errors="replace")
+    return open(file, "r", encoding="utf-8-sig", errors="replace")
+
+
+def _load_renishaw_dataframe(file, max_header_lines=100):
+    """Probe leading non-numeric header lines/delimiter and read into a DataFrame."""
+    read_kwargs = {
+        "names": ["x", "y", "lambda", "int"],
+        "encoding": "utf-8-sig",
+        "encoding_errors": "replace",
+    }
+
+    if hasattr(file, "readline"):
+        if hasattr(file, "seekable") and file.seekable():
+            start_pos = file.tell()
+            try:
+                skiprows, sep, _ = _probe_renishaw_lines(file.readline, max_header_lines)
+            finally:
+                file.seek(start_pos)
+            return pd.read_csv(file, sep=sep, skiprows=skiprows, **read_kwargs)
+
+        skiprows, sep, buffered = _probe_renishaw_lines(file.readline, max_header_lines)
+        rest = file.read()
+        if isinstance(rest, (bytes, bytearray)):
+            rest = rest.decode("utf-8-sig", errors="replace")
+        text = "".join(buffered[skiprows:]) + rest
+        return pd.read_csv(io.StringIO(text), sep=sep, **read_kwargs)
+
+    with _open_renishaw_text(file) as handle:
+        skiprows, sep, _ = _probe_renishaw_lines(handle.readline, max_header_lines)
+    return pd.read_csv(file, sep=sep, skiprows=skiprows, **read_kwargs)
+
+
 def read_renishaw(file):
-    """read Renishaw csv maps
+    """Read Renishaw tab- or comma-delimited map files, with or without headers.
+
+    Leading blank or non-numeric header lines (up to 100 lines) are detected
+    automatically and skipped before loading the 4-column ``(x, y, lambda, int)``
+    data.
 
     Parameters
     ==========
-    file : str
-        filename, including path
+    file : str, os.PathLike, or file-like object
+        Path to the map file or an open text/binary stream.
 
     Returns
     -------
-    X : m by n array
+    X : 1D ndarray
         X positions
-    Y : m by n array
-        Y position
-    lambdas : m by n array
-        Raman shift
-    intensities : m by n array
-        Intensities
+    Y : 1D ndarray
+        Y positions
+    lambdas : 1D ndarray
+        Raman shift axis for a single spectrum
+    intensities : 2D ndarray
+        Intensities with shape ``(len(lambdas), len(X))``
     """
-    df=pd.read_csv(file,names=['x','y','lambda','int'],sep='\t')
-    table=df.loc[:,'int'].values
-    lambdas=df.loc[:,'lambda'].values
-    lambda_0=lambdas[0]
-    lambdas_one=lambdas[: (np.argwhere(lambdas==lambda_0)[1])[0]]
+    df = _load_renishaw_dataframe(file)
+    if df.empty:
+        raise ValueError("Renishaw map file contains no numeric data rows.")
+    if not all(pd.api.types.is_numeric_dtype(df[col]) for col in df.columns):
+        raise ValueError("Renishaw map file contains non-numeric data rows.")
+    if not np.isfinite(df[["x", "y", "lambda"]].to_numpy(dtype=float)).all():
+        raise ValueError(
+            "Renishaw map file contains missing or non-finite coordinate/wavenumber values."
+        )
 
-    X=df.iloc[::lambdas_one.shape[0],0].values
-    Y=df.iloc[::lambdas_one.shape[0],1].values
+    table = df.loc[:, 'int'].values
+    lambdas = df.loc[:, 'lambda'].values
+    lambda_0 = lambdas[0]
+    first_shift_indices = np.flatnonzero(lambdas == lambda_0)
+    if first_shift_indices.shape[0] > 1:
+        n_wave = int(first_shift_indices[1])
+    else:
+        n_wave = lambdas.shape[0]
+    if df.shape[0] % n_wave != 0:
+        raise ValueError(
+            f"Renishaw map has {df.shape[0]} rows, which is not an exact "
+            f"multiple of spectrum length {n_wave}."
+        )
+    lambdas_one = lambdas[:n_wave]
 
-    intensities=np.transpose(np.reshape(table,(X.shape[0],lambdas_one.shape[0])))
-    lambdas=np.transpose(np.reshape(lambdas,(X.shape[0],lambdas_one.shape[0])))
+    X = df.iloc[::n_wave, 0].values
+    Y = df.iloc[::n_wave, 1].values
+
+    intensities = np.transpose(np.reshape(table, (X.shape[0], n_wave)))
 
     return X, Y, lambdas_one, intensities
 
